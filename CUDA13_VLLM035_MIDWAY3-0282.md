@@ -4,7 +4,7 @@ Date: 2026-12-16. Status: partly tested. Items not yet tested are marked.
 
 ## 1. Summary
 
-Node midway3-0282 has four Quadro RTX 6000 cards and the only NVIDIA driver on the cluster that supports CUDA 13.0. On 2026-12-10 we ran vLLM 0.26.0 on it with two software stacks (CUDA 12.9 and CUDA 13.0). Both ran on the new driver. The CUDA 13.0 stack was not faster than the CUDA 12.9 stack. We found one software version problem and one bug in our own test script. vLLM 0.27 and later need CUDA 13, so only this node can run them. On 2026-12-16 we built a vLLM 0.35.0 environment for this node. The first test with it passed for both Qwen3-4B (1 GPU) and Qwen3.8-27B (4 GPUs). Qwen3-4B ran 5-8% slower than under 0.26.0. Qwen3.8-27B ran 15-21% slower under load because 0.35.0 kept too little conversation memory and ran fewer requests at once; per request it was faster. A fix is not yet tested. The card has no FP4, FP8 or bfloat16 math, so 4-bit weights save memory but not compute time. Section 8 gives user-count estimates; they are estimates, not measurements.
+Node midway3-0282 has four Quadro RTX 6000 cards and the only NVIDIA driver on the cluster that supports CUDA 13.0. On 2026-12-10 we ran vLLM 0.26.0 on it with two software stacks (CUDA 12.9 and CUDA 13.0). Both ran on the new driver. The CUDA 13.0 stack was not faster than the CUDA 12.9 stack. We found one software version problem and one bug in our own test script. vLLM 0.27 and later need CUDA 13, so only this node can run them. On 2026-12-16 we built a vLLM 0.35.0 environment for this node. The first test with it passed for both Qwen3-4B (1 GPU) and Qwen3.8-27B (4 GPUs). Qwen3-4B ran 5-8% slower than under 0.26.0. Qwen3.8-27B was first 15-21% slower under load because our `--gpu-memory-utilization 0.90` setting kept its conversation memory too small. With that setting removed (job 65287541) it was 2-7% faster than under 0.26.0 and held 16% more context. The card has no FP4, FP8 or bfloat16 math, so 4-bit weights save memory but not compute time. Section 8 gives user-count estimates; they are estimates, not measurements.
 
 ## 2. The node and the driver
 
@@ -146,6 +146,23 @@ Why the 27B is slower overall: under 0.26.0 the server ran all 64 requests at on
 
 The cause is how 0.35.0 sizes the conversation memory (KV cache). Since 0.34 it starts small and is meant to grow on demand. In this run it was set to 2.50 GiB at startup ("Extended KV cache to 196 blocks") and the log shows no later growth, although about 5.75 GiB per GPU was free after warmup. Our scripts still pass `--gpu-memory-utilization 0.90`. The 0.34 release notes say this setting should usually be removed. Untested hypothesis: the 0.90 setting, or this model's mixed cache layout, stops the cache from growing. The startup figure of 110,733 tokens (6.76 users at 16K) is therefore not comparable with the 180,224 tokens reported by 0.26.0, and should not be used for user estimates yet.
 
+### Rerun without the memory setting (job 65287541)
+
+Same 27B test under 0.35.0, with `--gpu-memory-utilization` left out (`GPU_MEM_UTIL=none`), so vLLM sizes the conversation memory itself. The hypothesis above was correct.
+
+| Workload (tokens in / out) | 0.26.0 (64539361) | 0.35.0 at 0.90 (65284788) | 0.35.0, no setting (65287541) | 0.35.0 no setting vs 0.26.0 |
+|---|---|---|---|---|
+| 2048 / 8, output tokens/s | 6.35 | 6.40 | 6.48 | +2.0% |
+| 64 / 1024, output tokens/s | 565.5 | 445.7 | 584.2 | +3.3% |
+| 64 / 1024, mean time to first token | 5.5 s | 33.7 s | 3.7 s | -32% |
+| 1024 / 512, output tokens/s | 364.1 | 310.4 | 387.6 | +6.5% |
+| 1024 / 512, mean time to first token | 13.9 s | 42.0 s | 7.0 s | -50% |
+| Conversation memory | 3.55 GiB/GPU, 180,224 tokens | 2.50 GiB, 110,733 tokens | 4.72 GiB, 209,602 tokens | +16% tokens |
+| Users at 16K context | 11.0 | 6.8 | 12.8 | |
+| Requests running at once (of 64) | 64 | 24 | 64 | |
+
+With the setting removed, 0.35.0 ran all 64 requests at once and was faster than 0.26.0 on every test. The log still reports 36 preemptions over the whole run, against none under 0.26.0; their cost is already in the numbers above. Conclusion: when using vLLM 0.35.0, do not pass `--gpu-memory-utilization` unless the GPU is shared with another process.
+
 ## 6. What vLLM 0.35.0 changes for this node
 
 These come from the release notes for 0.27.0 through 0.35.0. We have not measured them on this node unless stated.
@@ -215,9 +232,9 @@ Speed limit: reading prompts runs in float16 math, and 4-bit weights do not spee
 
 ## 9. Open items and next steps
 
-Item 1 is the next step. Items 2 to 6 have not been started.
+Items 1 to 6 have not been started.
 
-1. Rerun the 27B under 0.35.0 without `--gpu-memory-utilization 0.90`, to see whether the conversation memory then grows and all 64 requests run at once. Also find out why Qwen3-4B is 5-8% slower.
+1. Rerun Qwen3-4B under 0.35.0 without `--gpu-memory-utilization` (the 27B rerun, job 65287541, fixed the 27B slowdown this way). Change the default in our scripts for 0.35.0.
 2. Fix the `wait` bug (lines 185 and 208 of tools/cuda-update-test-suite.sbatch). Rerun share, coloc and sleep in the 0.35.0 env. Compare one 4-GPU split, two 2-GPU copies and four 1-GPU copies, with and without dual-batch overlap.
 3. Load-test Gemma QAT 4-bit and Qwen3.6-AWQ at 8, 16, 32 and 64 concurrent users.
 4. Re-run the 60-problem coding test in float16 on this node for Qwen3.8-27B and Gemma-4-31B. Generate on 0282 with tools/stage2_bench.py. Score on caslake with tools/stage2_score.py.
@@ -240,4 +257,4 @@ Item 1 is the next step. Items 2 to 6 have not been started.
 | 0.35.0 env | `/project/rcc/mehta5/conda-envs/vllm-serve-0282-v0350` |
 | Git branch / commit | `worktree-vllm035-0282-env`, 1d245d2 (origin) |
 
-Job IDs: 64539361 (cu129), 64539533 (cu130), 64541022 (suite), 65284788 (0.35.0, completed).
+Job IDs: 64539361 (cu129), 64539533 (cu130), 64541022 (suite), 65284788 (0.35.0, completed), 65287541 (0.35.0 27B rerun without the memory setting, completed).

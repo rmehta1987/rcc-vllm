@@ -37,7 +37,7 @@ REPO=/project/rcc/mehta5/vllm
 ENV_KIND="${ENV_KIND:-cu129}"
 DTYPE="${DTYPE:-half}"                 # Turing has no bf16
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-16384}" # stage1 accept-check sends max_tokens=8192 + prompt
-GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"
+GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"   # "none" = omit the flag (vLLM >= 0.34 sizes the KV cache itself)
 EAGER="${EAGER:-auto}"                 # auto = CUDA graphs, fall back to eager if serve fails
 RUNS="${RUNS:-bench-cuda-update-test-qwen3-4b:$REPO/models/Qwen3-4B:1 bench-cuda-update-test-qwen38-27b:$REPO/models/Qwen3.8-27B:4}"
 OUT_ROOT="${OUT_ROOT:-$REPO/_scratch/cuda-update-test}"
@@ -112,13 +112,14 @@ serve_and_bench() {   # served_name model_dir tp eager(0|1)
   local log="$OUT/serve_${tag}.log"
   local devs; devs=$(seq -s, 0 $((tp - 1)))
   local eflag=(); [ "$eager" = 1 ] && eflag=(--enforce-eager)
+  local mflag=(); [ "$GPU_MEM_UTIL" != none ] && mflag=(--gpu-memory-utilization "$GPU_MEM_UTIL")
   echo "=== $(date '+%T') $tag on GPUs $devs (port $port) ==="
   CUDA_VISIBLE_DEVICES="$devs" vllm serve "$mdir" \
     --served-model-name "$name" --host 127.0.0.1 --port "$port" \
     --tensor-parallel-size "$tp" --dtype "$DTYPE" --trust-remote-code \
     --enable-prefix-caching --max-model-len "$MAX_MODEL_LEN" \
-    --gpu-memory-utilization "$GPU_MEM_UTIL" --reasoning-parser qwen3 \
-    "${eflag[@]}" > "$log" 2>&1 &
+    --reasoning-parser qwen3 \
+    "${mflag[@]}" "${eflag[@]}" > "$log" 2>&1 &
   local spid=$! t0=$SECONDS
   # stage1 accept-check doubles as the readiness wait (it polls /v1/models, fails fast if serve dies)
   export SMOKE_SERVE_PID=$spid SMOKE_DEADLINE_EPOCH=$(( $(date +%s) + 3000 ))

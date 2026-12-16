@@ -4,7 +4,7 @@ Date: 2026-12-16. Status: partly tested. Items not yet tested are marked.
 
 ## 1. Summary
 
-Node midway3-0282 has four Quadro RTX 6000 cards and the only NVIDIA driver on the cluster that supports CUDA 13.0. On 2026-12-10 we ran vLLM 0.26.0 on it with two software stacks (CUDA 12.9 and CUDA 13.0). Both ran on the new driver. The CUDA 13.0 stack was not faster than the CUDA 12.9 stack. We found one software version problem and one bug in our own test script. vLLM 0.27 and later need CUDA 13, so only this node can run them. On 2026-12-16 we built a vLLM 0.35.0 environment for this node. The first test with it (Qwen3-4B on 1 GPU) passed, but ran about 5% slower than under 0.26.0. The test with the 27B model on 4 GPUs was still running when this was written. The card has no FP4, FP8 or bfloat16 math, so 4-bit weights save memory but not compute time. Section 8 gives user-count estimates; they are estimates, not measurements.
+Node midway3-0282 has four Quadro RTX 6000 cards and the only NVIDIA driver on the cluster that supports CUDA 13.0. On 2026-12-10 we ran vLLM 0.26.0 on it with two software stacks (CUDA 12.9 and CUDA 13.0). Both ran on the new driver. The CUDA 13.0 stack was not faster than the CUDA 12.9 stack. We found one software version problem and one bug in our own test script. vLLM 0.27 and later need CUDA 13, so only this node can run them. On 2026-12-16 we built a vLLM 0.35.0 environment for this node. The first test with it passed for both Qwen3-4B (1 GPU) and Qwen3.8-27B (4 GPUs). Qwen3-4B ran 5-8% slower than under 0.26.0. Qwen3.8-27B ran 15-21% slower under load because 0.35.0 kept too little conversation memory and ran fewer requests at once; per request it was faster. A fix is not yet tested. The card has no FP4, FP8 or bfloat16 math, so 4-bit weights save memory but not compute time. Section 8 gives user-count estimates; they are estimates, not measurements.
 
 ## 2. The node and the driver
 
@@ -113,8 +113,9 @@ Code is on git branch `worktree-vllm035-0282-env` (pushed to the user's fork, or
 | Test | Result |
 |---|---|
 | Qwen3-4B, 1 GPU | PASSED (served and answered correctly) |
-| Qwen3.8-27B, 4 GPUs | Pending |
-| 27B speed numbers | Pending |
+| Qwen3.8-27B, 4 GPUs | PASSED (served and answered correctly). The 0.26.0 cu130 env failed on this model. |
+
+The job finished in 46 minutes (COMPLETED).
 
 Qwen3-4B speed, same node, same settings (float16, 0.90 memory limit, 64 requests at once), one run each:
 
@@ -124,9 +125,26 @@ Qwen3-4B speed, same node, same settings (float16, 0.90 memory limit, 64 request
 | 64 / 1024, ms per token per user (median) | 89.9 | 94.7 | +5.3% |
 | 2048 / 8, output tokens/s | 7.43 | 7.07 | -4.8% |
 | 2048 / 8, mean time to first token | 54.9 s | 57.6 s | +4.9% |
-| 1024 / 512, output tokens/s | 307.1 | pending | |
+| 1024 / 512, output tokens/s | 307.1 | 282.8 | -7.9% |
 
-On this small model and card, 0.35.0 is about 5% slower so far. The suite's repeated runs under 0.26.0 varied by about 0.1%, so this is larger than run-to-run noise, but it is one run. The cause is not known.
+On this small model and card, 0.35.0 is 5-8% slower. The suite's repeated runs under 0.26.0 varied by about 0.1%, so this is larger than run-to-run noise, but it is one run. The cause is not known.
+
+Qwen3.8-27B speed, split over 4 GPUs, same settings, one run each:
+
+| Workload (tokens in / out) | 0.26.0 (job 64539361) | 0.35.0 (job 65284788) | Change |
+|---|---|---|---|
+| 2048 / 8, output tokens/s | 6.35 | 6.40 | +0.8% |
+| 2048 / 8, mean time to first token | 66.5 s | 65.7 s | -1.2% |
+| 64 / 1024, output tokens/s | 565.5 | 445.7 | -21.2% |
+| 64 / 1024, mean time to first token | 5.5 s | 33.7 s | 6.1x longer |
+| 64 / 1024, ms per token per user (median) | 95.1 | 81.7 | -14% (faster) |
+| 1024 / 512, output tokens/s | 364.1 | 310.4 | -14.7% |
+| 1024 / 512, mean time to first token | 13.9 s | 42.0 s | 3.0x longer |
+| 1024 / 512, ms per token per user (median) | 147.0 | 115.6 | -21% (faster) |
+
+Why the 27B is slower overall: under 0.26.0 the server ran all 64 requests at once, with no requests pushed out. Under 0.35.0 it ran at most 24 at once, with 40 waiting, and it repeatedly pushed running requests out of memory to make room (the log reports up to 24 of these "preemptions" per 10-second interval). Each running request was faster per token. The total was lower because fewer requests ran at once and the rest waited.
+
+The cause is how 0.35.0 sizes the conversation memory (KV cache). Since 0.34 it starts small and is meant to grow on demand. In this run it was set to 2.50 GiB at startup ("Extended KV cache to 196 blocks") and the log shows no later growth, although about 5.75 GiB per GPU was free after warmup. Our scripts still pass `--gpu-memory-utilization 0.90`. The 0.34 release notes say this setting should usually be removed. Untested hypothesis: the 0.90 setting, or this model's mixed cache layout, stops the cache from growing. The startup figure of 110,733 tokens (6.76 users at 16K) is therefore not comparable with the 180,224 tokens reported by 0.26.0, and should not be used for user estimates yet.
 
 ## 6. What vLLM 0.35.0 changes for this node
 
@@ -197,9 +215,9 @@ Speed limit: reading prompts runs in float16 math, and 4-bit weights do not spee
 
 ## 9. Open items and next steps
 
-Item 1 is running. Items 2 to 6 have not been started.
+Item 1 is the next step. Items 2 to 6 have not been started.
 
-1. Finish job 65284788 (27B under 0.35.0) and compare it with job 64539361. Find out why Qwen3-4B is about 5% slower under 0.35.0.
+1. Rerun the 27B under 0.35.0 without `--gpu-memory-utilization 0.90`, to see whether the conversation memory then grows and all 64 requests run at once. Also find out why Qwen3-4B is 5-8% slower.
 2. Fix the `wait` bug (lines 185 and 208 of tools/cuda-update-test-suite.sbatch). Rerun share, coloc and sleep in the 0.35.0 env. Compare one 4-GPU split, two 2-GPU copies and four 1-GPU copies, with and without dual-batch overlap.
 3. Load-test Gemma QAT 4-bit and Qwen3.6-AWQ at 8, 16, 32 and 64 concurrent users.
 4. Re-run the 60-problem coding test in float16 on this node for Qwen3.8-27B and Gemma-4-31B. Generate on 0282 with tools/stage2_bench.py. Score on caslake with tools/stage2_score.py.
@@ -222,4 +240,4 @@ Item 1 is running. Items 2 to 6 have not been started.
 | 0.35.0 env | `/project/rcc/mehta5/conda-envs/vllm-serve-0282-v0350` |
 | Git branch / commit | `worktree-vllm035-0282-env`, 1d245d2 (origin) |
 
-Job IDs: 64539361 (cu129), 64539533 (cu130), 64541022 (suite), 65284788 (0.35.0, running).
+Job IDs: 64539361 (cu129), 64539533 (cu130), 64541022 (suite), 65284788 (0.35.0, completed).

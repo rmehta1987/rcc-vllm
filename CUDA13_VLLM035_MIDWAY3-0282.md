@@ -16,6 +16,7 @@ Node midway3-0282 has four Quadro RTX 6000 cards and the only NVIDIA driver on t
 | Number format | No bfloat16, so models run in float16 ("half") |
 | Driver | 580.178.04 (installed 2026-12-04), supports CUDA 13.0 |
 | Rest of cluster | Driver 535, CUDA 12.2 |
+| Linux kernel | 4.18.0-305.3.1.el8.x86_64, CentOS 8.4.2105. Same as all 554 compute nodes that report a kernel to Slurm (checked 2026-12-16 with `uname -r` inside job 65284788 and with `scontrol show node`). Only the NVIDIA driver changed. |
 | Access | Only under the user's explicit exception, Slurm reservation mehta5_206 (partition gpu, qos gpu, account rcc-staff) |
 | Billing | Ignored for these tests |
 

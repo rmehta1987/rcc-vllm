@@ -103,8 +103,11 @@ for s in $SETUPS; do
   PORT=$((8700 + RANDOM % 200))
   read -r -a EXTRA <<< "$(extra_args "$s")"
   echo; echo "=========== $(date '+%T') setup $s: ${EXTRA[*]:-(baseline)} port $PORT"
-  CUDA_VISIBLE_DEVICES=0,1,2,3 vllm serve "$MODEL" "${COMMON[@]}" --port "$PORT" "${EXTRA[@]}" \
-    > "$OUT/serve_${s}.log" 2>&1 &
+  # C: miniforge Python 3.12.9 lacks os.memfd_create, which the CPU KV tier needs (job 65310512
+  # failed with AttributeError). The shim adds it from glibc 2.28 via ctypes.
+  SHIM=""; [ "$s" = C ] && SHIM="$BENCH/memfd-shim"
+  PYTHONPATH="${SHIM}${SHIM:+:}${PYTHONPATH:-}" CUDA_VISIBLE_DEVICES=0,1,2,3 \
+    vllm serve "$MODEL" "${COMMON[@]}" --port "$PORT" "${EXTRA[@]}" > "$OUT/serve_${s}.log" 2>&1 &
   SPID=$!
   ok=0
   for i in $(seq 1 180); do   # up to 30 min to load

@@ -4,7 +4,7 @@ Date: 2026-12-16. Status: partly tested. Items not yet tested are marked.
 
 ## 1. Summary
 
-Node midway3-0282 has four Quadro RTX 6000 cards and the only NVIDIA driver on the cluster that supports CUDA 13.0. On 2026-12-10 we ran vLLM 0.26.0 on it with two software stacks (CUDA 12.9 and CUDA 13.0). Both ran on the new driver. The CUDA 13.0 stack was not faster than the CUDA 12.9 stack. We found one software version problem and one bug in our own test script. vLLM 0.27 and later need CUDA 13, so only this node can run them. On 2026-12-16 we built a vLLM 0.35.0 environment for this node. The first test with it passed for both Qwen3-4B (1 GPU) and Qwen3.8-27B (4 GPUs). Qwen3-4B ran 5-8% slower than under 0.26.0. Qwen3.8-27B was first 15-21% slower under load because our `--gpu-memory-utilization 0.90` setting kept its conversation memory too small. With that setting removed (job 65287541) it was 2-7% faster than under 0.26.0 and held 16% more context. The card has no FP4, FP8 or bfloat16 math, so 4-bit weights save memory but not compute time. Section 8 gives user-count estimates; they are estimates, not measurements.
+Node midway3-0282 has four Quadro RTX 6000 cards and the only NVIDIA driver on the cluster that supports CUDA 13.0. On 2026-12-10 we ran vLLM 0.26.0 on it with two software stacks (CUDA 12.9 and CUDA 13.0). Both ran on the new driver. The CUDA 13.0 stack was not faster than the CUDA 12.9 stack. We found one software version problem and one bug in our own test script. vLLM 0.27 and later need CUDA 13, so only this node can run them. On 2026-12-16 we built a vLLM 0.35.0 environment for this node. The first test with it passed for both Qwen3-4B (1 GPU) and Qwen3.8-27B (4 GPUs). Qwen3-4B ran 5-8% slower than under 0.26.0. Qwen3.8-27B was first 15-21% slower under load because our `--gpu-memory-utilization 0.90` setting kept its conversation memory too small. With that setting removed (job 65287541) it was 2-7% faster than under 0.26.0 and held 16% more context. In an agent-style test (section 9), reusing cached prompt text in 64-token steps instead of 832 cut re-read prompt tokens by 20% and time to first token by 12% while sessions fit in GPU memory; the CPU-memory tier did not start because our Python build lacks `os.memfd_create` (fix prepared). The card has no FP4, FP8 or bfloat16 math, so 4-bit weights save memory but not compute time. Section 8 gives user-count estimates; they are estimates, not measurements.
 
 ## 2. The node and the driver
 
@@ -230,9 +230,73 @@ All rows are estimates except the first. Method: per GPU 21.11 GiB is usable at 
 
 Speed limit: reading prompts runs in float16 math, and 4-bit weights do not speed it up. For 27B-size models with coding tools that send long prompts, prompt reading (about 1,600 tokens/s for the node, measured) likely limits the node to roughly 15-25 active users. That is below the memory numbers above (estimate). 4-bit weights mainly help writing speed. How many connected people this supports depends on how often each is in the middle of a request. That is not measured.
 
-## 9. Open items and next steps
+## 9. Agent workload test (job 65310512)
 
-Items 1 to 6 have not been started.
+### What it measured
+
+Coding agents (aider, opencode) send the whole conversation again on every turn. Most of each prompt is text the server has already seen. If the server keeps the processed form of that text (the prefix cache), it only has to read the new part. Reading prompts is the slowest step on this node, so this matters more than raw speed.
+
+The test played back synthetic agent sessions against Qwen3.8-27B on 4 GPUs (vLLM 0.35.0, float16, no `--gpu-memory-utilization`, thinking off, temperature 0 so every setup saw the same conversations). Load generator: vLLM's `benchmarks/multi_turn` from the v0.35.0 release, 8 clients. Each session had a 4,000-token instruction block shared by all sessions, 4,000 tokens of its own context, then 350-550 new tokens and a 100-150 token answer per turn. These sizes follow a public trace of tool-using agents (Mooncake `toolagent_trace.jsonl`: median prompt 6,346 tokens, 55% of prompt blocks repeated).
+
+| Phase | Sessions | What it tests |
+|---|---|---|
+| 1 | 16 | Everything fits in GPU memory (about 0.76x of it) |
+| 2 | 44 | About 1.65x what GPU memory holds, so old sessions are pushed out |
+
+| Setup | Server change | Purpose |
+|---|---|---|
+| A | none (prefix caching on) | Baseline. For this model the cache is reused only in steps of 832 tokens. |
+| B | `--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint` | Reuse cached text in steps of 64 tokens |
+| C | `--kv-offloading-size 48` | Keep pushed-out sessions in 48 GiB of CPU memory instead of dropping them |
+
+The plan was checked against the vLLM 0.35.0 source before submission. That review found three problems that were fixed first: a CPU-tier setting that would fail at startup, a load generator that could not import its libraries, and answers that would have come back empty because of the model's thinking mode.
+
+### Results
+
+Phase 1, sessions fit in GPU memory (152 requests in both setups):
+
+| | A | B | Change |
+|---|---|---|---|
+| Share of prompt tokens served from cache | 87.1% | 89.7% | +2.6 points |
+| Prompt tokens re-read per request | 1,354 | 1,081 | -20% |
+| Mean time to first token | 4.16 s | 3.67 s | -12% |
+| Mean time per output token | 157 ms | 135 ms | -14% |
+| Total time | 435.8 s | 378.5 s | -13% |
+| Longest wait for first token | 47.0 s | 47.0 s | same (first turns, nothing cached yet) |
+
+Phase 2, more sessions than GPU memory holds (216 requests in both setups):
+
+| | A | B |
+|---|---|---|
+| Share served from cache | 36.1% | 35.5% |
+| Prompt tokens re-read per request | 5,931 | 5,990 |
+| Mean time to first token | 9.91 s | 10.09 s |
+| Mean time per output token | 425 ms | 432 ms |
+| Total time | 1,709 s | 1,726 s |
+
+No running request was pushed out of memory in either setup (0 preemptions).
+
+What this shows:
+
+1. With all sessions in GPU memory, B re-reads 20% fewer prompt tokens and is 12-14% faster. The cost is nothing measurable: same memory (4.72 GiB per GPU), same startup time.
+2. Once there are more sessions than GPU memory holds, B makes no difference. Both re-read about 64% of each prompt (5,931 of about 9,300 tokens). This is the waste setup C is meant to remove.
+3. B gave identical answers for one long prompt answered fresh and then from cache.
+
+### Setup C did not run
+
+The server failed at startup: `AttributeError: module 'os' has no attribute 'memfd_create'`. vLLM's CPU tier calls this Python function when the tier is split into several pieces (this model has four kinds of cached state). The Python 3.12.9 build all our environments use (`/software/python-miniforge-25.3.0`) was compiled without it, although the node's C library (glibc 2.28) has it. It is not a GPU or driver problem; `/dev/shm` had 95 GB free.
+
+Fix prepared, not yet run: a small `sitecustomize.py` (`_scratch/agent-bench/memfd-shim/`) adds `os.memfd_create` by calling the C library directly. It works on a login node (create, size and map a shared region). `tools/agent-workload-test.sbatch` now puts it on the path for setup C only.
+
+### Notes
+
+- The load generator stopped some conversations early: phase 1 ran 152 of 160 planned requests (8 of 16 conversations finished), phase 2 ran 216 of 264 (12 of 44). The counts were the same in A and B, and prompt totals matched within 0.1%, so the comparison is fair.
+- Mean time per output token is higher here (135-432 ms) than in the earlier load tests because every request carries an 8,000-13,000 token prompt and prompt reading shares the GPUs with answer writing.
+- Results: `_scratch/agent-bench/run-65310512/` (server and client logs, server statistics every 30 s, per-request client statistics). Script: `tools/agent-workload-test.sbatch`.
+
+## 10. Open items and next steps
+
+Items 1 to 7 have not been started.
 
 1. Rerun Qwen3-4B under 0.35.0 without `--gpu-memory-utilization` (the 27B rerun, job 65287541, fixed the 27B slowdown this way). Change the default in our scripts for 0.35.0.
 2. Fix the `wait` bug (lines 185 and 208 of tools/cuda-update-test-suite.sbatch). Rerun share, coloc and sleep in the 0.35.0 env. Compare one 4-GPU split, two 2-GPU copies and four 1-GPU copies, with and without dual-batch overlap.
@@ -240,8 +304,9 @@ Items 1 to 6 have not been started.
 4. Re-run the 60-problem coding test in float16 on this node for Qwen3.8-27B and Gemma-4-31B. Generate on 0282 with tools/stage2_bench.py. Score on caslake with tools/stage2_score.py.
 5. Optional: pin transformers 5.14.1 in the cu130 0.26.0 env.
 6. Optional: build a separate training env and run a QLoRA test on Qwen3-4B.
+7. Rerun setup C of the agent workload test with the `memfd_create` shim: `sbatch --reservation=mehta5_206 --export=ALL,SETUPS=C tools/agent-workload-test.sbatch`. If B helps and C works, also test B and C together, and use `--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint` by default for this model.
 
-## 10. File and job reference
+## 11. File and job reference
 
 | What | Where |
 |---|---|
@@ -257,4 +322,4 @@ Items 1 to 6 have not been started.
 | 0.35.0 env | `/project/rcc/mehta5/conda-envs/vllm-serve-0282-v0350` |
 | Git branch / commit | `worktree-vllm035-0282-env`, 1d245d2 (origin) |
 
-Job IDs: 64539361 (cu129), 64539533 (cu130), 64541022 (suite), 65284788 (0.35.0, completed), 65287541 (0.35.0 27B rerun without the memory setting, completed).
+Job IDs: 64539361 (cu129), 64539533 (cu130), 64541022 (suite), 65284788 (0.35.0, completed), 65287541 (0.35.0 27B rerun without the memory setting, completed), 65310512 (agent workload, A and B completed, C failed at startup).

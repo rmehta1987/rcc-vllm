@@ -1,0 +1,224 @@
+# CUDA 13 and vLLM 0.35.0 on midway3-0282
+
+Date: 2026-12-16. Status: partly tested. Items not yet tested are marked.
+
+## 1. Summary
+
+Node midway3-0282 has four Quadro RTX 6000 cards and the only NVIDIA driver on the cluster that supports CUDA 13.0. On 2026-12-10 we ran vLLM 0.26.0 on it with two software stacks (CUDA 12.9 and CUDA 13.0). Both ran on the new driver. The CUDA 13.0 stack was not faster than the CUDA 12.9 stack. We found one software version problem and one bug in our own test script. vLLM 0.27 and later need CUDA 13, so only this node can run them. On 2026-12-16 we built a vLLM 0.35.0 environment for this node. The first test with it (Qwen3-4B on 1 GPU) passed, but ran about 5% slower than under 0.26.0. The test with the 27B model on 4 GPUs was still running when this was written. The card has no FP4, FP8 or bfloat16 math, so 4-bit weights save memory but not compute time. Section 8 gives user-count estimates; they are estimates, not measurements.
+
+## 2. The node and the driver
+
+| Item | Value |
+|---|---|
+| Node | midway3-0282 |
+| GPUs | 4x Quadro RTX 6000, 24 GB each (23.46 GiB usable) |
+| Generation | Turing, compute capability 7.5 (sm_75) |
+| Number format | No bfloat16, so models run in float16 ("half") |
+| Driver | 580.178.04 (installed 2026-12-04), supports CUDA 13.0 |
+| Rest of cluster | Driver 535, CUDA 12.2 |
+| Access | Only under the user's explicit exception, Slurm reservation mehta5_206 (partition gpu, qos gpu, account rcc-staff) |
+| Billing | Ignored for these tests |
+
+After the driver install, the node's Slurm daemon was not running. The node showed DOWN "Not responding" from 2026-12-10 09:55. It came back at 2026-12-10 17:15, and the queued jobs then ran.
+
+## 3. What we tested with vLLM 0.26.0 (Dec 10)
+
+Two environments, both on the new driver:
+
+- cu129: vLLM 0.26.0, torch 2.11 for CUDA 12.9, transformers 5.14.1.
+- cu130: vLLM 0.26.0, torch 2.11 for CUDA 13.0, transformers 5.26.0.
+
+| Job | What | Result |
+|---|---|---|
+| 64539361 | cu129: Qwen3-4B on 1 GPU, Qwen3.8-27B on 4 GPUs | Both served and answered the test coding question correctly |
+| 64539533 | cu130: same two models | 4B passed. 27B failed at startup |
+| 64541022 | Full test suite | Most parts finished. The job then hung and was killed at the 6 h time limit |
+
+### Measured: Qwen3.8-27B, float16, split over 4 GPUs, 64 requests at once (job 64539361)
+
+"Split over 4 GPUs" is called tensor parallel: each layer's math is divided among the GPUs.
+
+| Workload (tokens in / out) | Output tokens/s, total | Other |
+|---|---|---|
+| 2048 / 8 (mostly reading) | 6.35 | Mean time to first token 66.5 s; about 1,600 input tokens/s for the node |
+| 64 / 1024 (mostly writing) | 565.5 | 95 ms per token per user, about 10.5 tokens/s per user |
+| 1024 / 512 (balanced) | 364.1 | 147 ms per token per user |
+
+Memory for 27B: weights 13.11 GiB per GPU. 3.55 GiB per GPU is left for conversation memory (the KV cache). That holds 180,224 tokens, which is 11 users at 16K tokens of context.
+
+Memory for Qwen3-4B on 1 GPU: weights 7.56 GiB, 92,896 tokens of conversation memory (5.67 users at 16K).
+
+### Measured: suite (job 64541022), Qwen3-4B, 1 GPU, three repeats
+
+| Test | cu129 | cu130 |
+|---|---|---|
+| 1024 in / 512 out, tok/s | 311.8-311.9 | 311.8-311.8 |
+| 64 in / 1024 out, tok/s | 709.6-709.8 | 709.6-710.0 |
+
+- Without CUDA graphs (a launch-time speed feature): 312.9 and 707.2 tok/s. No difference.
+- GPU-to-GPU transfer (all-reduce) peaked at about 9.7 GB/s. The 4 GPUs talk over PCIe.
+- One model split over 2 GPUs: 535.8 tok/s with vLLM's own all-reduce, 529.1 with NCCL. About the same.
+- Four separate one-GPU servers at once: each 312 tok/s, the same as one alone.
+
+Conclusion: on this card the new driver gives compatibility (CUDA 13 software runs), not more speed.
+
+## 4. Problems found
+
+1. The cu130 27B failure was not the driver. vLLM crashed at startup while testing the model's image input path: "Found 1 <|image_pad|> tokens in the text but no images were passed". The cause is transformers 5.26.0 in the cu130 env. The cu129 env has 5.14.1 and works. vLLM 0.35.0 itself requires transformers below 5.26.0.
+2. The suite hang is a bug in our script tools/cuda-update-test-suite.sbatch. In the "share" part (line 185, same pattern at line 208 in "coloc"), a bare `wait` also waits for the vLLM servers running in the background. They never exit. The job sat idle from about 20:05 to 00:22. These parts never ran: share-dp4 and share-tp4 (one endpoint split different ways), coloc (two servers on one GPU), and sleep. Not fixed yet.
+
+## 5. The new vLLM 0.35.0 environment
+
+### Why
+
+The latest vLLM on PyPI is 0.35.0 (released 2026-12-08). We were on 0.26.0. Releases come about every two weeks. vLLM 0.27 and later need CUDA 13; 0.35.0 pins torch 2.14.0 and CUDA 13 libraries. Only midway3-0282 has a driver that can run them. So this environment is for this node only. The cu129 and cu130 0.26.0 environments were not changed. Production does not use the new one.
+
+### Check before building
+
+We checked that the 0.35.0 package still contains code compiled for this GPU (sm_75): 63 core GPU kernels and 24 mixture-of-experts kernels. FlashAttention-2 is built only for newer GPUs (sm_80 and up), so attention runs on the Triton backend. That is also what happened under 0.26.0.
+
+### What is in it
+
+Path: `/project/rcc/mehta5/conda-envs/vllm-serve-0282-v0350` (9.6 GB).
+
+| Package | Version |
+|---|---|
+| vLLM | 0.35.0 |
+| torch | 2.14.0+cu130 (CUDA 13.0), lists sm_75 among its targets |
+| transformers | 5.25.1 |
+| flashinfer | 0.7.6.post1 |
+| triton | 3.8.0 |
+
+`pip check` reports no broken requirements.
+
+### How it was built
+
+Run on a login node. It needs internet; compute nodes are offline.
+
+```bash
+bash tools/build_vllm_0282_env.sh 0.35.0
+```
+
+### How to use it
+
+```bash
+sbatch --reservation=mehta5_206 --export=ALL,ENV_KIND=v035 tools/cuda-update-test.sbatch
+```
+
+Code is on git branch `worktree-vllm035-0282-env` (pushed to the user's fork, origin), commit 1d245d2. It adds `tools/build_vllm_0282_env.sh` and an `ENV_KIND=v035` option in `tools/cuda-update-test.sbatch`.
+
+### First results (job 65284788)
+
+| Test | Result |
+|---|---|
+| Qwen3-4B, 1 GPU | PASSED (served and answered correctly) |
+| Qwen3.8-27B, 4 GPUs | Pending |
+| 27B speed numbers | Pending |
+
+Qwen3-4B speed, same node, same settings (float16, 0.90 memory limit, 64 requests at once), one run each:
+
+| Workload (tokens in / out) | 0.26.0 (job 64539361) | 0.35.0 (job 65284788) | Change |
+|---|---|---|---|
+| 64 / 1024, output tokens/s | 709.3 | 672.8 | -5.1% |
+| 64 / 1024, ms per token per user (median) | 89.9 | 94.7 | +5.3% |
+| 2048 / 8, output tokens/s | 7.43 | 7.07 | -4.8% |
+| 2048 / 8, mean time to first token | 54.9 s | 57.6 s | +4.9% |
+| 1024 / 512, output tokens/s | 307.1 | pending | |
+
+On this small model and card, 0.35.0 is about 5% slower so far. The suite's repeated runs under 0.26.0 varied by about 0.1%, so this is larger than run-to-run noise, but it is one run. The cause is not known.
+
+## 6. What vLLM 0.35.0 changes for this node
+
+These come from the release notes for 0.27.0 through 0.35.0. We have not measured them on this node unless stated.
+
+Useful here:
+
+- Qwen3.5-family models (Qwen3.8-27B and Qwen3.6-35B-A3B use this design) are faster. In 0.34, CUDA graphs work without torch.compile, with 3.0-8.8% lower time per token on NVIDIA cards. Part of prompt processing is fused, 1.16-1.50x.
+- Better reuse of already-processed prompt text for these models (0.35: 3 prompt passes reduced to 1 when resuming from cache). This helps coding tools that resend the same long context.
+- Suffix decoding is built in (0.34). It guesses several next tokens from text already seen, with no extra model. It suits small-memory cards and code edits.
+- Conversation memory is sized automatically from free memory (0.34). The default gpu-memory-utilization is now 1.0. Our scripts still set 0.90, so results stay comparable with 0.26.0.
+- 4-bit NVFP4 weight-only checkpoints run as 4-bit weights with float16 math (0.29). Optional MXFP4 unpacking at load (0.31) is untested here.
+- New `/health_generate` endpoint (0.35) that checks the server can actually generate.
+- Security fixes (0.32): three advisories. Cross-site browser requests are no longer allowed by default.
+- For splitting a model across GPUs: dual-batch overlap under tensor parallel (0.35) runs one batch's GPU-to-GPU transfer while another batch computes. This may matter on PCIe. Also expert-parallel improvements for mixture-of-experts models (0.34) and `--async-scheduling-depth` (0.35). None of these is tested on this node yet.
+- Fine-tuning related: vLLM does not train models. 0.35 improves LoRA adapter serving (`--max-expert-lora-rank` for mixture-of-experts experts; embedding and output-layer LoRA are now opt-in) and reinforcement-learning loops (weight reload on by default, including LoRA; sleep mode frees and restores GPU memory). Actual training needs a separate environment (peft, trl, bitsandbytes) in float16. QLoRA works on this GPU generation. Qwen3-4B on 1 GPU is the cheap first test. Whether the Qwen3.5-family training kernels run on sm_75 is unverified.
+
+Breaking changes checked: none of our scripts use removed flags. Removed: Mamba1 models, the lm-format-enforcer backend, Python 3.10. The legacy api_server entry point is deprecated (removal in 0.37).
+
+Not changed for this card: no FP4 or FP8 math (needs newer GPUs), no bfloat16, no FlashAttention-2. The rest of the cluster cannot run 0.35.0 until its driver is updated.
+
+## 7. FP4 and 4-bit weights on this card
+
+- Turing has no FP4 hardware. Only Blackwell (sm100, sm120) has it. Hopper does not either.
+- vLLM can still store weights in 4 bits and convert them to float16 for each calculation (the Marlin kernel). This saves memory, not math time.
+- Minimum GPU generation per format in vLLM 0.35.0:
+
+| Format | Minimum | On this card (7.5) |
+|---|---|---|
+| NVFP4 (ModelOpt) | 7.5 | Allowed |
+| MXFP4 | 8.0 | Refused |
+| FP8 (ModelOpt) | 8.9 | Refused |
+| Marlin 4-bit integer (AWQ, GPTQ, compressed-tensors) | 7.5 | Allowed |
+| ExLlama | 6.0 | Allowed |
+
+- Correction: earlier we said Marlin needs sm80. That was wrong. In 0.35.0 it is 7.5. So the two 4-bit models on disk (Gemma-4-31B-it-qat-w4a16 and Qwen3.6-35B-A3B-AWQ) should load. Not yet tested on this card.
+- Models that cannot run here: Qwen3.5-122B-FP8 (119 GB, and FP8 is refused) and Qwen2.5-72B (136 GB, does not fit).
+
+Prior coding scores (LiveCodeBench, 60-problem set), measured on other GPUs in bf16:
+
+| Model | Score |
+|---|---|
+| Qwen3.8-27B | 50.0% |
+| Gemma-4-31B-it | 66.7% |
+| Gemma-4-31B QAT 4-bit | 66.7% |
+| Qwen3.6-35B-A3B | 43.3% |
+| Qwen3.5-122B | 45.0% |
+
+These have not been re-measured in float16 on this card. That is an open test.
+
+## 8. Estimated number of users
+
+All rows are estimates except the first. Method: per GPU 21.11 GiB is usable at 0.90 utilization. Subtract weights and about 3-4.5 GiB of working memory. The rest holds conversation memory. Per-user memory at 16K context comes from measured runs: Qwen3.6-35B-A3B about 0.38 GiB (an A100 run: 11.22 GiB held 14.66 users at 32K); Qwen3.8-27B about 1.29 GiB (this node); Gemma-4-31B about 5.85 GiB (an A40 run: 16.25 GiB held 2.78 users at 16K).
+
+| Model / layout | Weights per GPU | Conversation memory, node | Users at 16K | Users at 32K |
+|---|---|---|---|---|
+| Qwen3.8-27B fp16, 4 GPUs (measured) | 13.1 GiB | 14.2 GiB | 11 | 5 |
+| Qwen3.8-27B 4-bit, 4 GPUs* | ~3.7 GiB | ~52 GiB | ~40 | ~20 |
+| Qwen3.8-27B 4-bit, two copies of 2 GPUs* | ~7.4 GiB | ~37 GiB | ~28 | ~14 |
+| Qwen3.6-35B-A3B AWQ, 4 GPUs | 5.6 GiB | ~50 GiB | ~130 | ~65 |
+| Qwen3.6-35B-A3B AWQ, two copies of 2 GPUs | 11.1 GiB | ~28 GiB | ~72 | ~36 |
+| Gemma-4-31B fp16, 4 GPUs | 14.75 GiB | ~13 GiB | ~2 | ~1 |
+| Gemma-4-31B QAT 4-bit, 4 GPUs | 4.7 GiB | ~54 GiB | ~9 | ~4 |
+
+*No 4-bit Qwen3.8-27B is on disk. One would need to be downloaded.
+
+Speed limit: reading prompts runs in float16 math, and 4-bit weights do not speed it up. For 27B-size models with coding tools that send long prompts, prompt reading (about 1,600 tokens/s for the node, measured) likely limits the node to roughly 15-25 active users. That is below the memory numbers above (estimate). 4-bit weights mainly help writing speed. How many connected people this supports depends on how often each is in the middle of a request. That is not measured.
+
+## 9. Open items and next steps
+
+Item 1 is running. Items 2 to 6 have not been started.
+
+1. Finish job 65284788 (27B under 0.35.0) and compare it with job 64539361. Find out why Qwen3-4B is about 5% slower under 0.35.0.
+2. Fix the `wait` bug (lines 185 and 208 of tools/cuda-update-test-suite.sbatch). Rerun share, coloc and sleep in the 0.35.0 env. Compare one 4-GPU split, two 2-GPU copies and four 1-GPU copies, with and without dual-batch overlap.
+3. Load-test Gemma QAT 4-bit and Qwen3.6-AWQ at 8, 16, 32 and 64 concurrent users.
+4. Re-run the 60-problem coding test in float16 on this node for Qwen3.8-27B and Gemma-4-31B. Generate on 0282 with tools/stage2_bench.py. Score on caslake with tools/stage2_score.py.
+5. Optional: pin transformers 5.14.1 in the cu130 0.26.0 env.
+6. Optional: build a separate training env and run a QLoRA test on Qwen3-4B.
+
+## 10. File and job reference
+
+| What | Where |
+|---|---|
+| Results (gitignored; only copy) | `/project/rcc/mehta5/vllm/_scratch/cuda-update-test/` |
+| Dec 10 run folders | `midway3-0282-cu129-64539361/`, `midway3-0282-cu130-64539533/`, `suite-midway3-0282-64541022/`, `slurm-*.out` |
+| New run output (expected) | `midway3-0282-v035-65284788/` and `slurm-65284788.out` |
+| Node test script | `tools/cuda-update-test.sbatch` |
+| Suite script (has the `wait` bug) | `tools/cuda-update-test-suite.sbatch` |
+| Env build script | `tools/build_vllm_0282_env.sh` |
+| GPU stack helper | `tools/gpu_stack.sh` |
+| cu129 env | `/project/rcc/mehta5/conda-envs/vllm-serve-cu129` |
+| cu130 env | `/project/rcc/mehta5/conda-envs/vllm-serve-cu130` |
+| 0.35.0 env | `/project/rcc/mehta5/conda-envs/vllm-serve-0282-v0350` |
+| Git branch / commit | `worktree-vllm035-0282-env`, 1d245d2 (origin) |
+
+Job IDs: 64539361 (cu129), 64539533 (cu130), 64541022 (suite), 65284788 (0.35.0, running).

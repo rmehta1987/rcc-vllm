@@ -22,6 +22,7 @@
 #
 #   sbatch tools/cuda-update-test.sbatch                                   # cu129 env (proven)
 #   sbatch --export=ALL,ENV_KIND=cu130 tools/cuda-update-test.sbatch       # separate CUDA-13 venv
+#   sbatch --export=ALL,ENV_KIND=v035 tools/cuda-update-test.sbatch        # vLLM 0.35.0 venv (0282 only)
 #   sbatch --nodelist=<node> --export=ALL,RUNS="bench-cuda-update-test-qwen3-4b:/path:1" tools/cuda-update-test.sbatch
 #
 # RUNS is a space-separated list of SERVED_NAME:MODEL_DIR:TP; each is served on the first TP GPUs,
@@ -66,6 +67,10 @@ case "$ENV_KIND" in
     export LD_LIBRARY_PATH="$ENV/lib:${LD_LIBRARY_PATH:-}" ;;
   cu130)
     ENV=/project/rcc/mehta5/conda-envs/vllm-serve-cu130
+    module load cuda/13.2
+    source "$ENV/bin/activate" ;;
+  v035)  # vLLM 0.35.0 / torch 2.14 (CUDA 13), midway3-0282 only -- tools/build_vllm_0282_env.sh
+    ENV=/project/rcc/mehta5/conda-envs/vllm-serve-0282-v0350
     module load cuda/13.2
     source "$ENV/bin/activate" ;;
   *) echo "unknown ENV_KIND=$ENV_KIND"; exit 2 ;;

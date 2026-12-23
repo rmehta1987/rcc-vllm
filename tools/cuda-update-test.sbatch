@@ -31,7 +31,7 @@
 # Gemma 4 QAT 4-bit (Marlin weights, fp16 math), speed at TP 4/2/1 plus the coding set at TP 4:
 #   M=/project/rcc/mehta5/vllm/models/Gemma-4-31B-it-qat-w4a16; N=bench-cuda-update-test-gemma4qat
 #   sbatch --reservation=mehta5_206 --time=06:00:00 --export=ALL,ENV_KIND=v035,GPU_MEM_UTIL=none,\
-#   CODE_TP=4,EXTRA_SERVE_ARGS=--language-model-only,RUNS="$N:$M:4 $N:$M:2 $N:$M:1" tools/cuda-update-test.sbatch
+#   CODE_TP=4,PY_SHIM_DIR=$PWD/tools/triton-tile-shim,EXTRA_SERVE_ARGS=--language-model-only,RUNS="$N:$M:4 $N:$M:2 $N:$M:1" tools/cuda-update-test.sbatch
 # Score the coding output on caslake with tools/stage2_score.py.
 #
 # FENCES: job name starts 'mrefresh-nest' (invisible to billing_sweep + production discovery);
@@ -47,6 +47,7 @@ GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"   # "none" = omit the flag (vLLM >= 0.34 si
 EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:-}"  # appended to every vllm serve, e.g. --language-model-only
 CODE_TP="${CODE_TP:-}"                 # if set, also generate the frozen 60-problem coding set on the run with this TP
 CODE_BUDGET_S="${CODE_BUDGET_S:-10800}" # wall-clock cap for that generation (serial, concurrency 1)
+PY_SHIM_DIR="${PY_SHIM_DIR:-}"         # prepended to PYTHONPATH, e.g. .../tools/triton-tile-shim (Gemma 4 on Turing)
 EAGER="${EAGER:-auto}"                 # auto = CUDA graphs, fall back to eager if serve fails
 RUNS="${RUNS:-bench-cuda-update-test-qwen3-4b:$REPO/models/Qwen3-4B:1 bench-cuda-update-test-qwen38-27b:$REPO/models/Qwen3.8-27B:4}"
 OUT_ROOT="${OUT_ROOT:-$REPO/_scratch/cuda-update-test}"
@@ -84,6 +85,7 @@ case "$ENV_KIND" in
     source "$ENV/bin/activate" ;;
   *) echo "unknown ENV_KIND=$ENV_KIND"; exit 2 ;;
 esac
+[ -n "$PY_SHIM_DIR" ] && export PYTHONPATH="$PY_SHIM_DIR${PYTHONPATH:+:$PYTHONPATH}"
 : "${CUDA_HOME:=$(dirname "$(dirname "$(command -v nvcc)")")}"
 export CUDA_HOME
 export VLLM_USE_DEEP_GEMM=0 VLLM_MOE_USE_DEEP_GEMM=0
@@ -106,7 +108,7 @@ mkdir -p "$OUT"
   nvidia-smi --query-gpu=index,name,driver_version,memory.total,compute_cap --format=csv
   nvidia-smi | sed -n 3p
   python -c "import torch,vllm;print('torch',torch.__version__,'cuda',torch.version.cuda,'vllm',vllm.__version__);print('arch_list',torch.cuda.get_arch_list());print('cc',torch.cuda.get_device_capability(0))"
-  echo "runs: $RUNS"; echo "dtype=$DTYPE max_model_len=$MAX_MODEL_LEN gpu_mem_util=$GPU_MEM_UTIL eager=$EAGER extra=$EXTRA_SERVE_ARGS code_tp=$CODE_TP"
+  echo "runs: $RUNS"; echo "dtype=$DTYPE max_model_len=$MAX_MODEL_LEN gpu_mem_util=$GPU_MEM_UTIL eager=$EAGER extra=$EXTRA_SERVE_ARGS code_tp=$CODE_TP shim=$PY_SHIM_DIR"
 } 2>&1 | tee "$OUT/env.txt"
 
 PROFILES=(

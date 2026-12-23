@@ -64,8 +64,21 @@ sm86. Not wired in on 2026-08-20, pending the frozen LCB-60 score.
 **Update: scored 2026-10-01, 66.67% (40/60), the same as BF16** (easy 12/12, medium 15/18,
 hard 13/30; BF16 is 12/12, 14/18, 14/30). Same subset, decode and concurrency 1, TP=1 on an
 A40. At n=60 a small difference would not show. Files:
-`benchmark/frozen_baseline/stage2_{gen,score}_bench-gemma4qat-a40.json`. Still NOT registered
-or served: no throughput measurement exists, so there is no billing rate row.
+`benchmark/frozen_baseline/stage2_{gen,score}_bench-gemma4qat-a40.json`. 
+
+**Update: throughput measured 2026-12-23** on one A40 (vLLM 0.26.0, bf16, 64 concurrent), against
+the existing BF16 rows on two A40s, which were also measured with `--enforce-eager`:
+
+| | BF16, 2x A40 | QAT, 1x A40, eager (65776158) | QAT, 1x A40, graphs (65776159) |
+|---|---|---|---|
+| prefill, input tok/s | 2301.2 | 1371.4 (-40%) | 1406.5 |
+| decode, output tok/s | 348.7 | 407.2 (+17%) | 377.2 |
+| balanced, output tok/s | 200.4 | 198.3 (-1%) | 201.0 |
+| KV cache, tokens | 51,325 | 58,051 | 51,694 |
+| floor | 1.0 SU/h | 0.5 SU/h | 0.5 SU/h |
+
+One run each. Results: `benchmark/results/gemma4qat-a40-tp1-*`. Still NOT registered or served, and
+no rate row has been written: that is a separate decision.
 
 ### GPU targets are now an allowlist, not a preference order (2026-08-20)
 

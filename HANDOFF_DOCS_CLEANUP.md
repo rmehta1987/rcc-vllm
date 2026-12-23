@@ -32,7 +32,7 @@ ls models/
 As of `b27780b`: served = `qwen2.5_72B`, `qwen3.8_27B`, `gemma4_31B`, `qwen3_4b`.
 Registered-not-served = `qwen3.5_122B` (FP8, Hopper-only), `qwen2.5_0.5B` (staff smoke).
 Also on disk but NOT registered: `Gemma-4-31B-it-qat-w4a16` (22 GB, staged and Gate-1 PASS,
-coding score 66.67%, same as BF16; throughput unmeasured — see "leave alone" below).
+coding score 66.67%, same as BF16; throughput in CHANGELOG.md — see "leave alone" below).
 
 ## Task 1 — remove retirement scaffolding
 
@@ -129,7 +129,7 @@ Do not tidy these away. Each is a live, user-affecting fact, and each was measur
   files. It must not appear in `docs/`.
 - `Gemma-4-31B-it-qat-w4a16`. Staged and proven to serve on one A40 at a 0.5 SU/h floor, but
   not registered and not served. Its coding score was measured on 2026-10-01: 66.67% (40/60),
-  the same as BF16. Throughput is not measured, so it has no billing rate row. Documenting it would advertise something
+  the same as BF16. Throughput was measured on 2026-12-23 (see CHANGELOG.md), but it has no billing rate row yet. Documenting it would advertise something
   users cannot start.
 
 ## Definition of done

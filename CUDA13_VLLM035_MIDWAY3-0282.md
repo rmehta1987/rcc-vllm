@@ -4,7 +4,7 @@ Date: 2026-12-16. Status: partly tested. Items not yet tested are marked.
 
 ## 1. Summary
 
-Node midway3-0282 has four Quadro RTX 6000 cards and the only NVIDIA driver on the cluster that supports CUDA 13.0. On 2026-12-10 we ran vLLM 0.26.0 on it with two software stacks (CUDA 12.9 and CUDA 13.0). Both ran on the new driver. The CUDA 13.0 stack was not faster than the CUDA 12.9 stack. We found one software version problem and one bug in our own test script. vLLM 0.27 and later need CUDA 13, so only this node can run them. On 2026-12-16 we built a vLLM 0.35.0 environment for this node. The first test with it passed for both Qwen3-4B (1 GPU) and Qwen3.8-27B (4 GPUs). Qwen3-4B ran 5-8% slower than under 0.26.0. Qwen3.8-27B was first 15-21% slower under load because our `--gpu-memory-utilization 0.90` setting kept its conversation memory too small. With that setting removed (job 65287541) it was 2-7% faster than under 0.26.0 and held 16% more context. In an agent-style test (section 9), reusing cached prompt text in 64-token steps instead of 832 cut re-read prompt tokens by 20% and time to first token by 12% while sessions fit in GPU memory; the CPU-memory tier did not start because our Python build lacks `os.memfd_create` (fix prepared). The card has no FP4, FP8 or bfloat16 math, so 4-bit weights save memory but not compute time. Section 8 gives user-count estimates; they are estimates, not measurements.
+Node midway3-0282 has four Quadro RTX 6000 cards and the only NVIDIA driver on the cluster that supports CUDA 13.0. On 2026-12-10 we ran vLLM 0.26.0 on it with two software stacks (CUDA 12.9 and CUDA 13.0). Both ran on the new driver. The CUDA 13.0 stack was not faster than the CUDA 12.9 stack. We found one software version problem and one bug in our own test script. vLLM 0.27 and later need CUDA 13, so only this node can run them. On 2026-12-16 we built a vLLM 0.35.0 environment for this node. The first test with it passed for both Qwen3-4B (1 GPU) and Qwen3.8-27B (4 GPUs). Qwen3-4B ran 5-8% slower than under 0.26.0. Qwen3.8-27B was first 15-21% slower under load because our `--gpu-memory-utilization 0.90` setting kept its conversation memory too small. With that setting removed (job 65287541) it was 2-7% faster than under 0.26.0 and held 16% more context. In an agent-style test (section 9), reusing cached prompt text in 64-token steps instead of 832 cut re-read prompt tokens by 20% and time to first token by 12% while sessions fit in GPU memory; the CPU-memory tier did not start because our Python build lacks `os.memfd_create` (fix prepared). The card has no FP4, FP8 or bfloat16 math, so 4-bit weights save memory but not compute time. On 2026-12-22 Gemma-4-31B QAT 4-bit ran on 2 and 4 GPUs after a workaround for an attention-kernel memory limit. It scored 70.0% on the coding test in float16, but was 35-61% slower than Qwen3.8-27B under load (section 7). Section 8 gives user-count estimates; most are not measurements.
 
 ## 2. The node and the driver
 
@@ -197,7 +197,7 @@ Not changed for this card: no FP4 or FP8 math (needs newer GPUs), no bfloat16, n
 | Marlin 4-bit integer (AWQ, GPTQ, compressed-tensors) | 7.5 | Allowed |
 | ExLlama | 6.0 | Allowed |
 
-- Correction: earlier we said Marlin needs sm80. That was wrong. In 0.35.0 it is 7.5. So the two 4-bit models on disk (Gemma-4-31B-it-qat-w4a16 and Qwen3.6-35B-A3B-AWQ) should load. Not yet tested on this card.
+- Correction: earlier we said Marlin needs sm80. That was wrong. In 0.35.0 it is 7.5. So the two 4-bit models on disk (Gemma-4-31B-it-qat-w4a16 and Qwen3.6-35B-A3B-AWQ) should load. Gemma does, with a workaround (measured below). Qwen3.6-AWQ is not yet tested on this card.
 - Models that cannot run here: Qwen3.5-122B-FP8 (119 GB, and FP8 is refused) and Qwen2.5-72B (136 GB, does not fit).
 
 Prior coding scores (LiveCodeBench, 60-problem set), measured on other GPUs in bf16:
@@ -210,11 +210,42 @@ Prior coding scores (LiveCodeBench, 60-problem set), measured on other GPUs in b
 | Qwen3.6-35B-A3B | 43.3% |
 | Qwen3.5-122B | 45.0% |
 
-These have not been re-measured in float16 on this card. That is an open test.
+On this card in float16, only Gemma QAT 4-bit has been re-measured: 70.0% (below).
+
+### Measured: Gemma-4-31B QAT 4-bit on this node (job 65756480, 2026-12-22)
+
+vLLM 0.35.0, 4-bit weights with float16 math, `--gpu-memory-utilization` left out, one run each.
+
+It does not start without a workaround. Some Gemma 4 attention layers use heads 512 wide. For those, the vLLM attention kernel needs 96 KB of on-chip shared memory and this card has 64 KB, so startup fails (job 65756136). `tools/triton-tile-shim` halves that kernel's tile from 32 to 16 tokens, which needs 64 KB. It computes the same attention. Only jobs that put it on `PYTHONPATH` are affected.
+
+| | 4 GPUs | 2 GPUs | 1 GPU |
+|---|---|---|---|
+| Starts at 16K context | Yes | Yes | No |
+| Weights per GPU | 4.96 GiB | 9.57 GiB | 18.69 GiB |
+| Conversation memory per GPU | 13.28 GiB | 9.63 GiB | 1.7 GiB (3.9 without CUDA graphs); 5.21 needed |
+| Tokens held | 167,221 | 60,617 | - |
+| Users at 16K context | 10.2 | 3.7 | - |
+
+On 1 GPU vLLM estimates a maximum context of 1,984 tokens (4,544 without CUDA graphs), too short for coding tools.
+
+Speed with 64 requests at once, against Qwen3.8-27B in float16 on the same node and vLLM version (job 65287541, 4 GPUs):
+
+| Workload (tokens in / out) | Gemma 4-bit, 4 GPUs | Gemma 4-bit, 2 GPUs | Qwen3.8-27B, 4 GPUs | Gemma vs Qwen, 4 GPUs |
+|---|---|---|---|---|
+| 2048 / 8, output tokens/s | 4.20 | 2.46 | 6.48 | -35% |
+| 64 / 1024, output tokens/s | 309.2 | 159.1 | 584.2 | -47% |
+| 1024 / 512, output tokens/s | 150.1 | 74.2 | 387.6 | -61% |
+| 1024 / 512, mean time to first token | 31.5 s | 269.7 s | 7.0 s | 4.5x longer |
+
+With one request at a time on 4 GPUs, Gemma wrote about 42 tokens/s (median of the server's log during the coding test). How much of the gap to Qwen comes from the smaller tile was not measured.
+
+Coding test (same 60 problems and settings, one request at a time, 4 GPUs): **70.0% (42/60)**, against 66.7% (40/60) for the same weights in bfloat16 on an A40 under vLLM 0.26.0. Four problems were gained and two lost, which is within noise at n=60. No sign that float16 hurts this model's coding. 7 answers hit the 8,192-token limit (5 on the A40).
+
+Results: `benchmark/results/0282-gemma4qat-65756480/`. Server logs: `_scratch/cuda-update-test/midway3-0282-v035-65756480/`.
 
 ## 8. Estimated number of users
 
-All rows are estimates except the first. Method: per GPU 21.11 GiB is usable at 0.90 utilization. Subtract weights and about 3-4.5 GiB of working memory. The rest holds conversation memory. Per-user memory at 16K context comes from measured runs: Qwen3.6-35B-A3B about 0.38 GiB (an A100 run: 11.22 GiB held 14.66 users at 32K); Qwen3.8-27B about 1.29 GiB (this node); Gemma-4-31B about 5.85 GiB (an A40 run: 16.25 GiB held 2.78 users at 16K).
+All rows are estimates except those marked measured. Method: per GPU 21.11 GiB is usable at 0.90 utilization. Subtract weights and about 3-4.5 GiB of working memory. The rest holds conversation memory. Per-user memory at 16K context comes from measured runs: Qwen3.6-35B-A3B about 0.38 GiB (an A100 run: 11.22 GiB held 14.66 users at 32K); Qwen3.8-27B about 1.29 GiB (this node); Gemma-4-31B about 5.85 GiB (an A40 run: 16.25 GiB held 2.78 users at 16K).
 
 | Model / layout | Weights per GPU | Conversation memory, node | Users at 16K | Users at 32K |
 |---|---|---|---|---|
@@ -224,7 +255,7 @@ All rows are estimates except the first. Method: per GPU 21.11 GiB is usable at 
 | Qwen3.6-35B-A3B AWQ, 4 GPUs | 5.6 GiB | ~50 GiB | ~130 | ~65 |
 | Qwen3.6-35B-A3B AWQ, two copies of 2 GPUs | 11.1 GiB | ~28 GiB | ~72 | ~36 |
 | Gemma-4-31B fp16, 4 GPUs | 14.75 GiB | ~13 GiB | ~2 | ~1 |
-| Gemma-4-31B QAT 4-bit, 4 GPUs | 4.7 GiB | ~54 GiB | ~9 | ~4 |
+| Gemma-4-31B QAT 4-bit, 4 GPUs (measured; 32K is half of 16K) | 4.96 GiB | 53.1 GiB | 10 | 5 |
 
 *No 4-bit Qwen3.8-27B is on disk. One would need to be downloaded.
 
@@ -296,12 +327,12 @@ Fix prepared, not yet run: a small `sitecustomize.py` (`_scratch/agent-bench/mem
 
 ## 10. Open items and next steps
 
-Items 1 to 7 have not been started.
+Items 3 and 4 are partly done. The others have not been started.
 
 1. Rerun Qwen3-4B under 0.35.0 without `--gpu-memory-utilization` (the 27B rerun, job 65287541, fixed the 27B slowdown this way). Change the default in our scripts for 0.35.0.
 2. Fix the `wait` bug (lines 185 and 208 of tools/cuda-update-test-suite.sbatch). Rerun share, coloc and sleep in the 0.35.0 env. Compare one 4-GPU split, two 2-GPU copies and four 1-GPU copies, with and without dual-batch overlap.
-3. Load-test Gemma QAT 4-bit and Qwen3.6-AWQ at 8, 16, 32 and 64 concurrent users.
-4. Re-run the 60-problem coding test in float16 on this node for Qwen3.8-27B and Gemma-4-31B. Generate on 0282 with tools/stage2_bench.py. Score on caslake with tools/stage2_score.py.
+3. Load-test Qwen3.6-AWQ at 8, 16, 32 and 64 concurrent users, and Gemma QAT 4-bit at 8, 16 and 32 (64 is done, section 7).
+4. Re-run the 60-problem coding test in float16 on this node for Qwen3.8-27B (Gemma QAT 4-bit is done, section 7). Generate on 0282 with tools/stage2_bench.py. Score on caslake with tools/stage2_score.py.
 5. Optional: pin transformers 5.14.1 in the cu130 0.26.0 env.
 6. Optional: build a separate training env and run a QLoRA test on Qwen3-4B.
 7. Rerun setup C of the agent workload test with the `memfd_create` shim: `sbatch --reservation=mehta5_206 --export=ALL,SETUPS=C tools/agent-workload-test.sbatch`. If B helps and C works, also test B and C together, and use `--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint` by default for this model.

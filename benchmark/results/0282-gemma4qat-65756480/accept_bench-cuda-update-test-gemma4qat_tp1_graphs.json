@@ -1,0 +1,6 @@
+{
+  "stage": "1",
+  "served_name": "bench-cuda-update-test-gemma4qat",
+  "pass": false,
+  "reason": "server process exited during load"
+}

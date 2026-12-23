@@ -28,6 +28,12 @@
 # RUNS is a space-separated list of SERVED_NAME:MODEL_DIR:TP; each is served on the first TP GPUs,
 # accept-checked with tools/stage1_smoke.py, then load-tested with `vllm bench serve`.
 #
+# Gemma 4 QAT 4-bit (Marlin weights, fp16 math), speed at TP 4/2/1 plus the coding set at TP 4:
+#   M=/project/rcc/mehta5/vllm/models/Gemma-4-31B-it-qat-w4a16; N=bench-cuda-update-test-gemma4qat
+#   sbatch --reservation=mehta5_206 --time=06:00:00 --export=ALL,ENV_KIND=v035,GPU_MEM_UTIL=none,\
+#   CODE_TP=4,EXTRA_SERVE_ARGS=--language-model-only,RUNS="$N:$M:4 $N:$M:2 $N:$M:1" tools/cuda-update-test.sbatch
+# Score the coding output on caslake with tools/stage2_score.py.
+#
 # FENCES: job name starts 'mrefresh-nest' (invisible to billing_sweep + production discovery);
 # every served name starts 'bench-' (never a MODEL_REGISTRY key). Asserted below.
 
@@ -38,6 +44,9 @@ ENV_KIND="${ENV_KIND:-cu129}"
 DTYPE="${DTYPE:-half}"                 # Turing has no bf16
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-16384}" # stage1 accept-check sends max_tokens=8192 + prompt
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"   # "none" = omit the flag (vLLM >= 0.34 sizes the KV cache itself)
+EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:-}"  # appended to every vllm serve, e.g. --language-model-only
+CODE_TP="${CODE_TP:-}"                 # if set, also generate the frozen 60-problem coding set on the run with this TP
+CODE_BUDGET_S="${CODE_BUDGET_S:-10800}" # wall-clock cap for that generation (serial, concurrency 1)
 EAGER="${EAGER:-auto}"                 # auto = CUDA graphs, fall back to eager if serve fails
 RUNS="${RUNS:-bench-cuda-update-test-qwen3-4b:$REPO/models/Qwen3-4B:1 bench-cuda-update-test-qwen38-27b:$REPO/models/Qwen3.8-27B:4}"
 OUT_ROOT="${OUT_ROOT:-$REPO/_scratch/cuda-update-test}"
@@ -97,7 +106,7 @@ mkdir -p "$OUT"
   nvidia-smi --query-gpu=index,name,driver_version,memory.total,compute_cap --format=csv
   nvidia-smi | sed -n 3p
   python -c "import torch,vllm;print('torch',torch.__version__,'cuda',torch.version.cuda,'vllm',vllm.__version__);print('arch_list',torch.cuda.get_arch_list());print('cc',torch.cuda.get_device_capability(0))"
-  echo "runs: $RUNS"; echo "dtype=$DTYPE max_model_len=$MAX_MODEL_LEN gpu_mem_util=$GPU_MEM_UTIL eager=$EAGER"
+  echo "runs: $RUNS"; echo "dtype=$DTYPE max_model_len=$MAX_MODEL_LEN gpu_mem_util=$GPU_MEM_UTIL eager=$EAGER extra=$EXTRA_SERVE_ARGS code_tp=$CODE_TP"
 } 2>&1 | tee "$OUT/env.txt"
 
 PROFILES=(
@@ -113,13 +122,14 @@ serve_and_bench() {   # served_name model_dir tp eager(0|1)
   local devs; devs=$(seq -s, 0 $((tp - 1)))
   local eflag=(); [ "$eager" = 1 ] && eflag=(--enforce-eager)
   local mflag=(); [ "$GPU_MEM_UTIL" != none ] && mflag=(--gpu-memory-utilization "$GPU_MEM_UTIL")
+  local rparser=qwen3; case "$(basename "$mdir")" in [Gg]emma-4*) rparser=gemma4 ;; esac
   echo "=== $(date '+%T') $tag on GPUs $devs (port $port) ==="
   CUDA_VISIBLE_DEVICES="$devs" vllm serve "$mdir" \
     --served-model-name "$name" --host 127.0.0.1 --port "$port" \
     --tensor-parallel-size "$tp" --dtype "$DTYPE" --trust-remote-code \
     --enable-prefix-caching --max-model-len "$MAX_MODEL_LEN" \
-    --reasoning-parser qwen3 \
-    "${mflag[@]}" "${eflag[@]}" > "$log" 2>&1 &
+    --reasoning-parser "$rparser" \
+    "${mflag[@]}" "${eflag[@]}" $EXTRA_SERVE_ARGS > "$log" 2>&1 &
   local spid=$! t0=$SECONDS
   # stage1 accept-check doubles as the readiness wait (it polls /v1/models, fails fast if serve dies)
   export SMOKE_SERVE_PID=$spid SMOKE_DEADLINE_EPOCH=$(( $(date +%s) + 3000 ))
@@ -140,6 +150,13 @@ serve_and_bench() {   # served_name model_dir tp eager(0|1)
       || echo "bench profile $1 FAILED (see $OUT/bench_${tag}_$1.log)"
     grep -E "Successful requests|Benchmark duration|Total input tokens|Output token throughput|Mean TTFT|Median TPOT" "$OUT/bench_${tag}_$1.log" | sed "s/^/  [$1] /"
   done
+  if [ "$CODE_TP" = "$tp" ]; then
+    echo "=== $(date '+%T') coding set (60 problems, serial) for $tag ==="
+    MODEL_DIR="$mdir" TP="$tp" NEST_SERVE_PID=$spid NEST_DEADLINE_EPOCH=$(( $(date +%s) + CODE_BUDGET_S )) \
+      python "$REPO/tools/stage2_bench.py" client "http://127.0.0.1:$port" "$name" "$OUT/stage2_gen_${tag}.json" \
+      > "$OUT/stage2_gen_${tag}.log" 2>&1 || echo "coding generation rc=$? (see $OUT/stage2_gen_${tag}.log)"
+    tail -3 "$OUT/stage2_gen_${tag}.log"
+  fi
   kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
   sleep 10
   return 0

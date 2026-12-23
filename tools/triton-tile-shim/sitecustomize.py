@@ -2,10 +2,13 @@
 kernel when it needs more shared memory than the GPU has.
 
 Turing (sm_75, midway3-0282) has 64 KB of shared memory per block. For Gemma 4's 512-wide
-global-attention heads vLLM 0.35.0 picks a 32-token tile for prompt processing, which needs 96 KB in
-fp16 (16 KB query + 16 KB output + 2 x 32 KB key/value), so the server dies in warmup (job 65756136).
-A 16-token tile needs exactly 64 KB. num_stages does not change this requirement (tested).
-The tile only sets how many keys each loop step covers, so the attention computed is the same.
+global-attention heads vLLM 0.35.0 picks a 32-token tile for prompt processing, which needs 96 KB, so
+the server dies in warmup (job 65756136). Triton does not use tensor cores on sm_75: it widens fp16
+operands to fp32 in shared memory, so the peak is head x 4 B x (BLOCK_M + tile) = 512 x 4 x (16 + 32).
+A 16-token tile needs exactly 64 KB. num_stages and num_warps do not change this requirement.
+The tile only sets how many keys each loop step covers: same attention, up to rounding.
+vLLM main makes the same change for capability < 8.0 (PR #60317, merged 2026-12-17; not in 0.35.0 or
+0.36.0rc1). Drop this shim once the installed vLLM has _select_gemma_cuda_hd512_config.
 Triton raises OutOfResources before launching the kernel, so a retry never runs it twice.
 Only the 2D path (IS_3D false) is touched: the 3D path shares its tile with reduce_segments.
 """
@@ -32,7 +35,7 @@ if JITFunction is not None:
             try:
                 out = _run(self, *args, **{**kwargs, "TILE_SIZE": tile})
             except OutOfResources as err:
-                if "shared memory" not in str(err) or tile <= 8:
+                if "shared memory" not in str(err) or tile <= 16:  # Triton dots need an inner size of at least 16 in fp16
                     raise
                 print(f"[triton-tile-shim] {dict(zip(_SHAPE, key))}: tile {tile} -> {tile // 2} ({err})",
                       file=sys.stderr, flush=True)

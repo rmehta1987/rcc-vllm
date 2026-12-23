@@ -237,11 +237,32 @@ Speed with 64 requests at once, against Qwen3.8-27B in float16 on the same node 
 | 1024 / 512, output tokens/s | 150.1 | 74.2 | 387.6 | -61% |
 | 1024 / 512, mean time to first token | 31.5 s | 269.7 s | 7.0 s | 4.5x longer |
 
-With one request at a time on 4 GPUs, Gemma wrote about 42 tokens/s (median of the server's log during the coding test). How much of the gap to Qwen comes from the smaller tile was not measured.
+With one request at a time on 4 GPUs, Gemma wrote about 42 tokens/s (median of the server's log during the coding test). The smaller tile is unlikely to explain the gap to Qwen (see the shim check below).
 
 Coding test (same 60 problems and settings, one request at a time, 4 GPUs): **70.0% (42/60)**, against 66.7% (40/60) for the same weights in bfloat16 on an A40 under vLLM 0.26.0. Four problems were gained and two lost, which is within noise at n=60. No sign that float16 hurts this model's coding. 7 answers hit the 8,192-token limit (5 on the A40).
 
 Results: `benchmark/results/0282-gemma4qat-65756480/`. Server logs: `_scratch/cuda-update-test/midway3-0282-v035-65756480/`.
+
+### Is the tile shim the right fix? (checked 2026-12-23)
+
+Yes, until a vLLM release includes the same change.
+
+- vLLM's main branch does the same thing for cards below compute capability 8.0: tile 16 for 512-wide heads ([PR 60317](https://github.com/vllm-project/vllm/pull/60317), merged 2026-12-17). It is not in 0.35.0 or 0.36.0rc1. Others report the same crash on T4 and Quadro RTX 8000 ([issue 38918](https://github.com/vllm-project/vllm/issues/38918)). An SGLang guide uses 16-token tiles for Gemma 4 on T4s ([PR 52725](https://github.com/sgl-project/sglang/pull/52725), open).
+- Cause: Triton does not use tensor cores on this card, so it widens float16 values to float32 in shared memory. The need is head width x 4 bytes x (16 + tile): 96 KB at tile 32, 64 KB at tile 16.
+- No other vLLM setting or attention backend that avoids it was found.
+
+We timed vLLM's real attention kernel on this card (`tools/triton-tile-shim/bench_tile.py`; 20 repeats per setting on each of two GPUs, which agreed; shapes as with 4 GPUs). Every output matched a float32 reference to about 3e-4 relative error.
+
+| Layer type | Setting | 2,048-token prompt | 8,192-token prompt |
+|---|---|---|---|
+| Global, heads 512 wide | tile 16, 4 warps (the shim) | 31.5 ms | 502 ms |
+| | tile 16, 8 warps | +42% | +37% |
+| | tile 16, 4 warps, `num_stages` 1 (as in vLLM main) | same | same |
+| Sliding, heads 256 wide | tile 32, 4 warps (vLLM default) | 11.8 ms | 56.3 ms |
+| | tile 16, 4 warps | -18% | -19% |
+| | tile 32, 8 warps | -16% | -16% |
+
+The shim's setting is the fastest tested for the 512-wide layers. Tile 32 cannot run there, but at width 256 tile 16 is faster than 32, so the smaller tile is unlikely to be a speed cost. Using tile 16 for the 256-wide layers as well could speed up prompt reading by very roughly 5% (estimate, not tested in a server).
 
 ## 8. Estimated number of users
 

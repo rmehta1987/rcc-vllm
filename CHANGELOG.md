@@ -44,8 +44,8 @@ and 1024 > the 389 available. Not yet unpinned in the launcher.
 
 `google/gemma-4-31B-it-qat-w4a16-ct` staged (22 GB, Gate-D PASS): compressed-tensors
 pack-quantized, 4-bit, group_size 32, vision tower and lm_head in the ignore list.
-Quantization-AWARE training, so quality should be near-lossless — but Google publishes NO
-quantized-vs-BF16 benchmark, so that is an assumption, not a measurement.
+Quantization-AWARE training, so quality should be near-lossless. Google publishes NO
+quantized-vs-BF16 benchmark, so we measured it (2026-10-01, below).
 
 Gate-1 PASS at TP=1 on a single A40 (job 53742254): `Using MarlinLinearKernel for
 CompressedTensorsWNA16`, weights 18.7 GiB, **KV cache 16.25 GiB = 45,488 tokens**. Against
@@ -59,8 +59,13 @@ BF16 Gemma on TWO A40s (51,325 tokens), that is nearly the same cache on half th
 A first attempt OOM'd; the cause was multimodal profiling (vLLM allocates dummy image/video
 inputs at startup), fixed by `--language-model-only`. Marlin kernel selection was never the
 problem — that was the real uncertainty and it is settled: 4-bit compressed-tensors works on
-sm86. NOT wired in: quality is unmeasured, and the frozen LCB-60 gauntlet is the only
-acceptable evidence before a 0.5 SU/h tier is offered to users.
+sm86. Not wired in on 2026-08-20, pending the frozen LCB-60 score.
+
+**Update: scored 2026-10-01, 66.67% (40/60), the same as BF16** (easy 12/12, medium 15/18,
+hard 13/30; BF16 is 12/12, 14/18, 14/30). Same subset, decode and concurrency 1, TP=1 on an
+A40. At n=60 a small difference would not show. Files:
+`benchmark/frozen_baseline/stage2_{gen,score}_bench-gemma4qat-a40.json`. Still NOT registered
+or served: no throughput measurement exists, so there is no billing rate row.
 
 ### GPU targets are now an allowlist, not a preference order (2026-08-20)
 

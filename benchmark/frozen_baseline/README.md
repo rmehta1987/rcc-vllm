@@ -21,6 +21,9 @@ or thinking mode) -- that needs the weights.
 | `stage2_gen_bench-qwen38-27b.json` | its raw 60 completions (job 53496745) |
 | `stage2_score_bench-gemma4-31b.json` | **Gemma-4-31B-it, 66.67% (40/60)**, Gate-2 PASS, score job 53554777. |
 | `stage2_gen_bench-gemma4-31b.json` | its raw 60 completions (gen 53546905 + tail resume 53554776) |
+| `stage2_score_bench-gemma4qat-a40.json` | **Gemma-4-31B-it QAT 4-bit** (`Gemma-4-31B-it-qat-w4a16`), 66.67% (40/60), TP=1 on one A40, 2026-10-01. Weights still on disk. |
+| `stage2_gen_bench-gemma4qat-a40.json` | its raw 60 completions |
+| `stage1_bench-gemma4qat-a40.json` | its serve accept-check (2026-08-20) |
 | `model_refresh_manifest.jsonl` | per-stage measured outcomes for the whole round |
 
 ## Frozen protocol these were measured under
